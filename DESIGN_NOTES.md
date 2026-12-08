@@ -30,7 +30,48 @@ and `test_idempotency_key_ignores_json_formatting_and_key_order`.
 Which MCP transport did you use, and why? What can your tool access, and how did you limit
 that? What input does it read that you don't control, and how do you handle it?
 
-<!-- Your answer here -->
+`mcp_server/server.py`, built on the official MCP Python SDK (`mcp` 2.x, `MCPServer`). One
+tool, `check_plan(path)`, returning structured output: `passed`, `missing` (sorted addresses),
+`checked_count`, `missing_tag`, `idempotency_key`. It calls the same pure `evaluate_plan()` as
+the CLI, so the CLI and MCP results can't drift. Run with `python -m mcp_server`.
+
+**Transport: stdio.** The client (Claude Code, an IDE, a CI agent) launches the server as a
+local subprocess and talks over stdin/stdout. That fits the job: the tool reads local plan
+files, so it should run next to them with the launching user's permissions. It opens no
+network port, so there is nothing to authenticate, no CORS/DNS-rebinding exposure and no
+other user can reach it. Streamable HTTP would only be worth it for a shared, remote service,
+and would then need auth (OAuth/token) and TLS — not justified for a local file check.
+
+**What the tool can access, and how it's limited:**
+- *Read-only, one directory.* It can only read `.json` files under one root — `HAVEN_PLAN_ROOT`,
+  default the working directory at startup. The path is resolved (`..` collapsed, symlinks
+  followed) and must still be inside the root, so `../`, absolute paths and a symlink pointing
+  out (e.g. to `/etc/hosts`) are refused. Non-`.json` files and directories are refused.
+- *No write, no network, no shell, no AWS/Terraform calls.* It never runs `terraform` or
+  anything else; it only parses a file. Declared via tool annotations
+  (`readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`).
+- *Bounded.* Files over 50 MB are refused before parsing.
+- Errors don't reveal the server's filesystem layout (the root path isn't echoed back).
+
+**Input I don't control, and how it's handled:**
+1. *The `path` argument* — chosen by an LLM or whoever drives the client, so possibly
+   attacker-influenced (prompt injection could steer it at `~/.ssh/...`). Handled by the root
+   restriction above, plus rejecting empty strings and null bytes.
+2. *The plan file contents* — generated from Terraform config that anyone with repo access can
+   change. Parsed only as JSON (never evaluated); invalid JSON, a non-object top level, a
+   non-list `resource_changes`, non-object entries and pathologically deep nesting
+   (`RecursionError`) all return a clean MCP tool error (`isError: true`) instead of crashing
+   the server or being reported as a pass. Missing or odd-typed fields inside an entry are
+   treated conservatively (not taggable / tag missing), as in the CLI.
+3. *Strings echoed back to the model.* Resource addresses come from the plan, so a hostile one
+   could contain text aimed at the LLM. The tool returns addresses only (never tag values or
+   other attributes) as structured data, and the server's instructions tell the client they're
+   data, not instructions.
+
+Verified: `tests/test_mcp_server.py` calls the tool through a real MCP `Client` (fixture →
+the 3 missing addresses; `../` path → tool error), and a manual run over real stdio covered
+the edited fixture copy, symlink escape, absolute path, wrong extension, invalid/deep JSON
+and repeated calls (identical results).
 
 ## Any other decision with a non-obvious alternative
 
@@ -58,3 +99,10 @@ that? What input does it read that you don't control, and how do you handle it?
 - **Core logic split from I/O.** `evaluate_plan(dict) -> CheckResult` is pure; `check_plan(path)`
   only loads, prints and maps to an exit code. Tests use in-memory plan dicts as the test
   double, and the MCP tool (B3) reuses `evaluate_plan` instead of parsing stdout.
+- **MCP SDK 2.x, pinned `mcp>=2.3,<3`.** Most examples online use 1.x's `FastMCP`, which 2.x
+  renamed to `MCPServer` (importing `mcp.server.fastmcp` fails on 2.x). Building on the current
+  major and capping below 3 keeps CI's fresh `pip install` from picking up a future breaking
+  major.
+- **The MCP tool returns an error for a bad plan instead of `passed: false`.** "Couldn't read
+  the plan" and "plan has untagged resources" need different fixes; an `isError` result keeps
+  them apart, mirroring the CLI's exit 2 vs exit 1.
